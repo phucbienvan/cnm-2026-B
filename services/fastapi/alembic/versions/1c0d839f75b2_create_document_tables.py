@@ -2,8 +2,6 @@
 
 from alembic import op
 
-from app.core.config import settings
-
 revision = "1c0d839f75b2"
 down_revision = None
 branch_labels = None
@@ -11,45 +9,35 @@ depends_on = None
 
 
 def upgrade() -> None:
-    dimensions = settings.embedding_dimensions
-    if not 1 <= dimensions <= 2000:
-        raise ValueError("EMBEDDING_DIMENSIONS must be between 1 and 2000 for the HNSW vector index")
-
-    op.execute("CREATE EXTENSION IF NOT EXISTS vector")
     op.execute("""
         CREATE TABLE documents (
-            id uuid PRIMARY KEY,
-            filename text NOT NULL,
-            content_type text,
-            file_hash text NOT NULL UNIQUE,
-            storage_path text NOT NULL,
-            status text NOT NULL DEFAULT 'processing',
-            error_message text,
-            chunk_count integer NOT NULL DEFAULT 0,
-            created_at timestamptz NOT NULL DEFAULT now()
+            id CHAR(36) PRIMARY KEY,
+            filename VARCHAR(255) NOT NULL,
+            content_type VARCHAR(100),
+            file_hash VARCHAR(255) NOT NULL UNIQUE,
+            storage_path TEXT NOT NULL,
+            status VARCHAR(50) NOT NULL DEFAULT 'processing',
+            error_message TEXT,
+            chunk_count INT NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    op.execute(f"""
-        CREATE TABLE document_chunks (
-            id bigserial PRIMARY KEY,
-            document_id uuid NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-            chunk_index integer NOT NULL,
-            content text NOT NULL,
-            page_number integer,
-            section_title text,
-            metadata jsonb NOT NULL DEFAULT '{{}}'::jsonb,
-            embedding vector({dimensions}) NOT NULL,
-            search_vector tsvector GENERATED ALWAYS AS (
-                to_tsvector('simple', coalesce(section_title, '') || ' ' || content)
-            ) STORED,
-            UNIQUE (document_id, chunk_index)
-        )
-    """)
-    op.execute("CREATE INDEX chunks_document_id_idx ON document_chunks (document_id)")
-    op.execute("CREATE INDEX chunks_search_vector_idx ON document_chunks USING gin (search_vector)")
     op.execute("""
-        CREATE INDEX chunks_embedding_hnsw_idx
-        ON document_chunks USING hnsw (embedding vector_cosine_ops)
+        CREATE TABLE document_chunks (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            document_id CHAR(36) NOT NULL,
+            chunk_index INT NOT NULL,
+            content LONGTEXT NOT NULL,
+            page_number INT,
+            section_title VARCHAR(255),
+            metadata JSON NOT NULL,
+            embedding JSON NOT NULL,
+            UNIQUE KEY uq_document_chunk (document_id, chunk_index),
+            KEY chunks_document_id_idx (document_id),
+            FULLTEXT KEY chunks_search_idx (section_title, content),
+            CONSTRAINT fk_chunks_document
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+        )
     """)
 
 
