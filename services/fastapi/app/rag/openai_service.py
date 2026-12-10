@@ -33,9 +33,9 @@ def embed_texts(texts: Iterable[str]) -> list[list[float]]:
         response = get_client().embeddings.create(
             model=settings.OPENAI_EMBEDDING_MODEL,
             input=items[start : start + EMBEDDING_BATCH_SIZE],
-            dimensions=settings.embedding_dimensions,
+            dimensions=settings.embedding_dimensions,git status
         )
-        embeddings.extend(item.embedding for item in sorted(response.data, key=lambda d: d.index))
+        embeddings.extend(item.embedding for item in sorted(response.data, key=lambda d: 0 if d.index is None else d.index))
     return embeddings
 
 
