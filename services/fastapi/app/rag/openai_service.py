@@ -35,7 +35,10 @@ def embed_texts(texts: Iterable[str]) -> list[list[float]]:
             input=items[start : start + EMBEDDING_BATCH_SIZE],
             dimensions=settings.embedding_dimensions,
         )
-        embeddings.extend(item.embedding for item in sorted(response.data, key=lambda d: d.index))
+        embeddings.extend(
+            item.embedding
+            for item in sorted(response.data, key=lambda d: 0 if d.index is None else d.index)
+        )
     return embeddings
 
 
