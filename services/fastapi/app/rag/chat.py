@@ -8,7 +8,11 @@ from app.rag.text import build_context, build_single_source_context, is_relevant
 NO_ANSWER = "Không tìm thấy thông tin liên quan trong tài liệu."
 
 
-def answer_question(question: str, top_k: int | None = None) -> dict[str, Any]:
+def answer_question(
+    question: str,
+    top_k: int | None = None,
+    history: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     settings = get_settings()
     limit = top_k or settings.RAG_TOP_K
 
@@ -23,7 +27,7 @@ def answer_question(question: str, top_k: int | None = None) -> dict[str, Any]:
         context = build_context(relevant)
 
     return {
-        "answer": generate_answer(question, context),
+        "answer": generate_answer(question, context, history),
         "sources": [
             {
                 "document_id": str(r["document_id"]),

@@ -43,11 +43,16 @@ def embed_query(text: str) -> list[float]:
     return embed_texts([text])[0]
 
 
-def generate_answer(question: str, context: str) -> str:
+def generate_answer(
+    question: str,
+    context: str,
+    history: list[dict[str, str]] | None = None,
+) -> str:
     response = get_client().chat.completions.create(
         model=get_settings().OPENAI_MODEL,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
+            *({"role": m["role"], "content": m["content"]} for m in history or []),
             {"role": "user", "content": f"Ngữ cảnh:\n{context}\n\nCâu hỏi: {question}"},
         ],
     )
