@@ -25,12 +25,6 @@ class Setting:
     def embedding_dimensions(self) -> int:
         return int(os.getenv("EMBEDDING_DIMENSIONS", "1536"))
 
-    # Lowercase names used by the RAG modules (app/rag).
-    @property
-    def database_url(self) -> str:
-        # psycopg.connect() does not accept SQLAlchemy's "+psycopg" driver suffix.
-        return self.DATABASE_URL.replace("postgresql+psycopg://", "postgresql://", 1)
-
     @property
     def max_upload_mb(self) -> int:
         return self.MAX_UPLOAD_MB
