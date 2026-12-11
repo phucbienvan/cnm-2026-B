@@ -1,82 +1,129 @@
-from contextlib import contextmanager
-from typing import Any, Iterator
+from __future__ import annotations
 
-from psycopg import Connection, connect
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
+from contextlib import contextmanager
+from datetime import datetime
+from decimal import Decimal
+from functools import lru_cache
+from typing import Any, Iterator
+from uuid import UUID
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    BigInteger,
+    Computed,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    delete,
+    func,
+    select,
+    text,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID as PG_UUID
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
+from sqlalchemy.schema import CreateIndex
 
 from app.core.config import get_settings
-from app.rag.text import ParsedChunk, vector_literal
+from app.rag.text import ParsedChunk
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Document(Base):
+    __tablename__ = "documents"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    filename: Mapped[str] = mapped_column(Text)
+    content_type: Mapped[str | None] = mapped_column(Text)
+    file_hash: Mapped[str] = mapped_column(Text, unique=True)
+    storage_path: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default="processing")
+    error_message: Mapped[str | None] = mapped_column(Text)
+    chunk_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    chunks: Mapped[list[DocumentChunk]] = relationship(
+        back_populates="document", passive_deletes="all"
+    )
+
+
+class DocumentChunk(Base):
+    __tablename__ = "document_chunks"
+    __table_args__ = (
+        UniqueConstraint("document_id", "chunk_index"),
+        Index("chunks_document_id_idx", "document_id"),
+        Index("chunks_search_vector_idx", "search_vector", postgresql_using="gin"),
+        Index(
+            "chunks_embedding_hnsw_idx",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    document_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE")
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer)
+    content: Mapped[str] = mapped_column(Text)
+    page_number: Mapped[int | None] = mapped_column(Integer)
+    section_title: Mapped[str | None] = mapped_column(Text)
+    metadata_: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, server_default=text("'{}'::jsonb")
+    )
+    embedding: Mapped[list[float]] = mapped_column(
+        Vector(get_settings().embedding_dimensions)
+    )
+    search_vector: Mapped[str | None] = mapped_column(
+        TSVECTOR,
+        Computed(
+            "to_tsvector('simple', coalesce(section_title, '') || ' ' || content)",
+            persisted=True,
+        ),
+    )
+
+    document: Mapped[Document] = relationship(back_populates="chunks")
+
+
+@lru_cache(maxsize=1)
+def _get_engine() -> Engine:
+    url = make_url(get_settings().database_url).set(drivername="postgresql+psycopg")
+    return create_engine(url)
 
 
 @contextmanager
-def connection() -> Iterator[Connection[Any]]:
-    conn = connect(get_settings().database_url, row_factory=dict_row)
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+def connection() -> Iterator[Session]:
+    with Session(_get_engine()) as session, session.begin():
+        yield session
 
 
 def init_database() -> None:
-    dimensions = get_settings().embedding_dimensions
-    with connection() as conn:
-        conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS documents (
-                id uuid PRIMARY KEY,
-                filename text NOT NULL,
-                content_type text,
-                file_hash text NOT NULL UNIQUE,
-                storage_path text NOT NULL,
-                status text NOT NULL DEFAULT 'processing',
-                error_message text,
-                chunk_count integer NOT NULL DEFAULT 0,
-                created_at timestamptz NOT NULL DEFAULT now()
-            )
-            """
-        )
-        conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS document_chunks (
-                id bigserial PRIMARY KEY,
-                document_id uuid NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                chunk_index integer NOT NULL,
-                content text NOT NULL,
-                page_number integer,
-                section_title text,
-                metadata jsonb NOT NULL DEFAULT '{{}}'::jsonb,
-                embedding vector({dimensions}) NOT NULL,
-                search_vector tsvector GENERATED ALWAYS AS (
-                    to_tsvector('simple', coalesce(section_title, '') || ' ' || content)
-                ) STORED,
-                UNIQUE(document_id, chunk_index)
-            )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS chunks_document_id_idx ON document_chunks(document_id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS chunks_search_vector_idx "
-            "ON document_chunks USING gin(search_vector)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw_idx "
-            "ON document_chunks USING hnsw (embedding vector_cosine_ops)"
-        )
+    with connection() as session:
+        session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        conn = session.connection()
+        Base.metadata.create_all(conn)
+
+        # Existing tables may still be missing indexes.
+        for index in DocumentChunk.__table__.indexes:
+            conn.execute(CreateIndex(index, if_not_exists=True))
 
 
 def find_document_by_hash(file_hash: str) -> dict[str, Any] | None:
-    with connection() as conn:
-        return conn.execute(
-            "SELECT * FROM documents WHERE file_hash = %s", (file_hash,)
-        ).fetchone()
+    statement = select(Document.__table__).where(Document.file_hash == file_hash)
+    with connection() as session:
+        row = session.execute(statement).mappings().first()
+        return dict(row) if row is not None else None
 
 
 def create_document(
@@ -86,22 +133,26 @@ def create_document(
     file_hash: str,
     storage_path: str,
 ) -> None:
-    with connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO documents (id, filename, content_type, file_hash, storage_path)
-            VALUES (%s, %s, %s, %s, %s)
-            """,
-            (document_id, filename, content_type, file_hash, storage_path),
+    with connection() as session:
+        session.add(
+            Document(
+                id=UUID(document_id),
+                filename=filename,
+                content_type=content_type,
+                file_hash=file_hash,
+                storage_path=storage_path,
+            )
         )
 
 
 def mark_document_failed(document_id: str, message: str) -> None:
-    with connection() as conn:
-        conn.execute(
-            "UPDATE documents SET status = 'failed', error_message = %s WHERE id = %s",
-            (message[:2000], document_id),
-        )
+    statement = (
+        update(Document)
+        .where(Document.id == UUID(document_id))
+        .values(status="failed", error_message=message[:2000])
+    )
+    with connection() as session:
+        session.execute(statement)
 
 
 def store_chunks(
@@ -112,109 +163,104 @@ def store_chunks(
     if len(chunks) != len(embeddings):
         raise ValueError("Chunk and embedding counts do not match")
 
+    document_uuid = UUID(document_id)
     rows = [
-        (
-            document_id,
-            index,
-            chunk.content,
-            chunk.page_number,
-            chunk.section_title,
-            Jsonb(chunk.metadata),
-            vector_literal(embedding),
+        DocumentChunk(
+            document_id=document_uuid,
+            chunk_index=index,
+            content=chunk.content,
+            page_number=chunk.page_number,
+            section_title=chunk.section_title,
+            metadata_=chunk.metadata,
+            embedding=embedding,
         )
         for index, (chunk, embedding) in enumerate(zip(chunks, embeddings, strict=True))
     ]
-    with connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                """
-                INSERT INTO document_chunks (
-                    document_id, chunk_index, content, page_number,
-                    section_title, metadata, embedding
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
-                """,
-                rows,
-            )
-        conn.execute(
-            """
-            UPDATE documents
-            SET status = 'ready', chunk_count = %s, error_message = NULL
-            WHERE id = %s
-            """,
-            (len(chunks), document_id),
+    with connection() as session:
+        session.add_all(rows)
+        session.flush()
+        session.execute(
+            update(Document)
+            .where(Document.id == document_uuid)
+            .values(status="ready", chunk_count=len(chunks), error_message=None)
         )
 
 
 def list_documents() -> list[dict[str, Any]]:
-    with connection() as conn:
-        return list(
-            conn.execute(
-                """
-                SELECT id, filename, status, error_message, chunk_count, created_at
-                FROM documents ORDER BY created_at DESC
-                """
-            ).fetchall()
-        )
+    statement = select(
+        Document.id,
+        Document.filename,
+        Document.status,
+        Document.error_message,
+        Document.chunk_count,
+        Document.created_at,
+    ).order_by(Document.created_at.desc())
+    with connection() as session:
+        return [dict(row) for row in session.execute(statement).mappings()]
 
 
 def delete_document(document_id: str) -> str | None:
-    with connection() as conn:
-        row = conn.execute(
-            "DELETE FROM documents WHERE id = %s RETURNING storage_path", (document_id,)
-        ).fetchone()
-        return row["storage_path"] if row else None
+    statement = (
+        delete(Document)
+        .where(Document.id == UUID(document_id))
+        .returning(Document.storage_path)
+    )
+    with connection() as session:
+        return session.execute(statement).scalar_one_or_none()
 
 
 def hybrid_search(query: str, embedding: list[float], limit: int) -> list[dict[str, Any]]:
     candidate_limit = max(limit * 4, 20)
-    embedding_value = vector_literal(embedding)
-    with connection() as conn:
-        rows = conn.execute(
-            """
-            WITH semantic AS (
-                SELECT id, row_number() OVER (ORDER BY embedding <=> %s::vector) AS rank
-                FROM document_chunks
-                ORDER BY embedding <=> %s::vector
-                LIMIT %s
-            ),
-            keyword AS (
-                SELECT id,
-                       row_number() OVER (
-                           ORDER BY ts_rank_cd(search_vector, websearch_to_tsquery('simple', %s)) DESC
-                       ) AS rank
-                FROM document_chunks
-                WHERE search_vector @@ websearch_to_tsquery('simple', %s)
-                ORDER BY ts_rank_cd(search_vector, websearch_to_tsquery('simple', %s)) DESC
-                LIMIT %s
-            ),
-            fused AS (
-                SELECT coalesce(semantic.id, keyword.id) AS id,
-                       coalesce(1.0 / (60 + semantic.rank), 0.0)
-                       + coalesce(1.0 / (60 + keyword.rank), 0.0) AS score
-                FROM semantic FULL OUTER JOIN keyword ON semantic.id = keyword.id
-            )
-            SELECT c.id, c.document_id, c.content, c.page_number, c.section_title,
-                   d.filename, fused.score,
-                   1 - (c.embedding <=> %s::vector) AS semantic_similarity,
-                   c.search_vector @@ websearch_to_tsquery('simple', %s) AS keyword_match
-            FROM fused
-            JOIN document_chunks c ON c.id = fused.id
-            JOIN documents d ON d.id = c.document_id
-            WHERE d.status = 'ready'
-            ORDER BY fused.score DESC
-            LIMIT %s
-            """,
-            (
-                embedding_value,
-                embedding_value,
-                candidate_limit,
-                query,
-                query,
-                query,
-                candidate_limit,
-                embedding_value,
-                query,
-                limit,
-            ),
-        ).fetchall()
-        return list(rows)
+    distance = DocumentChunk.embedding.cosine_distance(embedding)
+    tsquery = func.websearch_to_tsquery("simple", query)
+    keyword_match = DocumentChunk.search_vector.bool_op("@@")(tsquery)
+    keyword_order = func.ts_rank_cd(DocumentChunk.search_vector, tsquery).desc()
+
+    semantic = (
+        select(DocumentChunk.id, func.row_number().over(order_by=distance).label("rank"))
+        .order_by(distance)
+        .limit(candidate_limit)
+        .cte("semantic")
+    )
+    keyword = (
+        select(
+            DocumentChunk.id,
+            func.row_number().over(order_by=keyword_order).label("rank"),
+        )
+        .where(keyword_match)
+        .order_by(keyword_order)
+        .limit(candidate_limit)
+        .cte("keyword")
+    )
+    score = func.coalesce(Decimal("1.0") / (60 + semantic.c.rank), 0) + func.coalesce(
+        Decimal("1.0") / (60 + keyword.c.rank), 0
+    )
+    fused = (
+        select(
+            func.coalesce(semantic.c.id, keyword.c.id).label("id"),
+            score.label("score"),
+        )
+        .select_from(semantic.join(keyword, semantic.c.id == keyword.c.id, full=True))
+        .cte("fused")
+    )
+    statement = (
+        select(
+            DocumentChunk.id,
+            DocumentChunk.document_id,
+            DocumentChunk.content,
+            DocumentChunk.page_number,
+            DocumentChunk.section_title,
+            Document.filename,
+            fused.c.score,
+            (1 - distance).label("semantic_similarity"),
+            keyword_match.label("keyword_match"),
+        )
+        .select_from(fused)
+        .join(DocumentChunk, DocumentChunk.id == fused.c.id)
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .where(Document.status == "ready")
+        .order_by(fused.c.score.desc())
+        .limit(limit)
+    )
+    with connection() as session:
+        return [dict(row) for row in session.execute(statement).mappings()]
