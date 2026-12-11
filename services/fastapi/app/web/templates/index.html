@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>CNM RAG Chat</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="layout">
+        <aside class="sidebar">
+            <h1 class="brand">CNM <span>RAG</span></h1>
+
+            <section class="card">
+                <h2>Tải tài liệu lên</h2>
+                <form action="/ui/documents" method="post" enctype="multipart/form-data" class="upload-form">
+                    $history_inputs
+                    <label class="file-picker">
+                        <input type="file" name="file" required>
+                        <span>Chọn tệp (PDF, DOCX, TXT…)</span>
+                    </label>
+                    <button type="submit" class="btn btn-secondary">Tải lên &amp; xử lý</button>
+                    <p class="hint">Việc xử lý có thể mất vài phút với tệp lớn.</p>
+                </form>
+            </section>
+
+            <section class="card documents">
+                <h2>Tài liệu <span class="count">$document_count</span></h2>
+                <ul class="doc-list">
+                    $documents
+                </ul>
+            </section>
+        </aside>
+
+        <main class="chat">
+            <header class="chat-header">
+                <h2>Hỏi đáp tài liệu</h2>
+                <a href="/ui" class="btn btn-ghost">Cuộc trò chuyện mới</a>
+            </header>
+
+            $flash
+
+            <div class="messages">
+                $messages
+            </div>
+
+            <form action="/ui/chat" method="post" class="composer">
+                $history_inputs
+                <textarea name="question" rows="3" maxlength="4000" required
+                          placeholder="Nhập câu hỏi về tài liệu…" autofocus></textarea>
+                <div class="composer-actions">
+                    <label class="top-k">
+                        Top K
+                        <input type="number" name="top_k" min="1" max="20" value="$top_k">
+                    </label>
+                    <button type="submit" class="btn btn-primary">Gửi</button>
+                </div>
+            </form>
+        </main>
+    </div>
+</body>
+</html>
